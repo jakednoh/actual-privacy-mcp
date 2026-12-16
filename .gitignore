@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.env.local
+actual-data/
+coverage/
+.idea/
+*.log
+.DS_Store
