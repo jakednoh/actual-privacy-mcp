@@ -1,7 +1,16 @@
 import { randomBytes } from 'node:crypto';
 import type { ActualTransaction } from '../actual/types.js';
-import { bucketAmount, formatCurrency } from '../privacy/scrubber.js';
+import {
+  bucketAmount,
+  formatCurrency,
+  MASKED_INCOME_LABEL,
+} from '../privacy/scrubber.js';
 import type { LookupContext, PrivacyShield } from '../privacy/shield.js';
+import {
+  detectRawUnlinkedTransfers,
+  type TransferBudgetImpact,
+  type TransferDetectionOptions,
+} from '../transfers/detector.js';
 import { daysBetween } from '../utils/dates.js';
 
 export type DuplicateKind =
@@ -22,15 +31,19 @@ export interface DuplicateSideSummary {
 }
 
 export interface DuplicateCandidateView {
-  pairId: string; // Opaque ID like D-001
+  pairId: string; // Opaque ID like D-001 or T-001
   kind: DuplicateKind;
   confidence: DuplicateConfidence;
   mergeable: boolean;
+  linkable: boolean;
   dayGap: number;
   direction: 'inflow' | 'outflow' | 'transfer';
   amount?: string;
   amountBucket: string;
   bothHaveDistinctBankIds?: boolean;
+  budgetImpact?: TransferBudgetImpact;
+  ambiguousMatch?: boolean;
+  bothSidesCategorized?: boolean;
   reason: string;
   transactions: [DuplicateSideSummary, DuplicateSideSummary];
 }
@@ -39,6 +52,8 @@ export interface DuplicateCandidateRecord {
   view: DuplicateCandidateView;
   transactionIds: [string, string];
   mergeable: boolean;
+  linkable: boolean;
+  budgetImpact?: TransferBudgetImpact;
 }
 
 export interface DuplicateDetectionOptions {
@@ -63,14 +78,18 @@ function summarizeSide(
   txn: ActualTransaction,
   ctx: LookupContext,
   shield: PrivacyShield,
+  options: { maskIncome?: boolean; knownOutflowMerchantKeys?: ReadonlySet<string> } = {},
 ): DuplicateSideSummary {
   const isStrict = shield.mode === 'strict';
   const accountLabel = isStrict
     ? (ctx.accountAliasById.get(txn.account) ?? 'Account')
     : (ctx.accountsById.get(txn.account)?.name ?? txn.account);
 
+  const isIncome =
+    options.maskIncome &&
+    shield.isIncomeSourceTransaction(txn, ctx, options.knownOutflowMerchantKeys);
   const raw = shield.getRawMerchantText(txn, ctx);
-  const merchant = shield.scrubMerchant(raw).scrubbed;
+  const merchant = isIncome ? MASKED_INCOME_LABEL : shield.scrubMerchant(raw).scrubbed;
   const category = txn.category ? (ctx.categoriesById.get(txn.category)?.name ?? null) : null;
 
   return {
@@ -121,10 +140,14 @@ export function findDuplicateCandidates(
     kind: DuplicateKind;
     confidence: DuplicateConfidence;
     mergeable: boolean;
+    linkable: boolean;
     dayGap: number;
     direction: DuplicateCandidateView['direction'];
     amountCents: number;
     bothHaveDistinctBankIds?: boolean;
+    budgetImpact?: TransferBudgetImpact;
+    ambiguousMatch?: boolean;
+    bothSidesCategorized?: boolean;
     reason: string;
     a: ActualTransaction;
     b: ActualTransaction;
@@ -213,6 +236,7 @@ export function findDuplicateCandidates(
           kind,
           confidence,
           mergeable: true,
+          linkable: false,
           dayGap: gap,
           direction: a.amount >= 0 ? 'inflow' : 'outflow',
           amountCents: a.amount,
@@ -226,88 +250,62 @@ export function findDuplicateCandidates(
     }
   }
 
-  // 2. Cross-account unlinked internal transfer detection
+  // 2. Cross-account unlinked internal transfer detection (delegated to shared transfer engine)
   if (includeUnlinkedTransfers) {
-    const outflowsByAbs = new Map<number, ActualTransaction[]>();
-    const inflowsByAbs = new Map<number, ActualTransaction[]>();
+    const { candidates: rawTransfers } = detectRawUnlinkedTransfers(eligible, ctx, shield, {
+      maxDayGap,
+      excludeTransactionIds: usedInSameAccountPair,
+    });
 
-    for (const txn of eligible) {
-      if (txn.transfer_id || usedInSameAccountPair.has(txn.id)) continue;
-      const abs = Math.abs(txn.amount);
-      if (txn.amount < 0) {
-        const list = outflowsByAbs.get(abs) ?? [];
-        list.push(txn);
-        outflowsByAbs.set(abs, list);
-      } else {
-        const list = inflowsByAbs.get(abs) ?? [];
-        list.push(txn);
-        inflowsByAbs.set(abs, list);
-      }
-    }
-
-    const usedInflowIds = new Set<string>();
-
-    for (const [absAmount, outflows] of outflowsByAbs) {
-      const inflows = inflowsByAbs.get(absAmount);
-      if (!inflows || inflows.length === 0) continue;
-
-      outflows.sort((x, y) => x.date.localeCompare(y.date));
-
-      for (const outTxn of outflows) {
-        let bestInflow: ActualTransaction | null = null;
-        let bestGap = Number.POSITIVE_INFINITY;
-
-        for (const inTxn of inflows) {
-          if (usedInflowIds.has(inTxn.id)) continue;
-          if (inTxn.account === outTxn.account) continue;
-          const gap = Math.abs(daysBetween(outTxn.date, inTxn.date));
-          if (gap <= maxDayGap && gap < bestGap) {
-            bestGap = gap;
-            bestInflow = inTxn;
-          }
-        }
-
-        if (bestInflow) {
-          usedInflowIds.add(bestInflow.id);
-          rawRecords.push({
-            sortScore: 150 - bestGap,
-            kind: 'unlinked_transfer',
-            confidence: bestGap <= 1 ? 'high' : 'medium',
-            mergeable: false,
-            dayGap: bestGap,
-            direction: 'transfer',
-            amountCents: absAmount,
-            reason: `Opposite-signed equal amounts across two accounts ${
-              bestGap === 0 ? 'on the same day' : `${bestGap} day(s) apart`
-            } with no transfer link. Link as a Transfer in Actual Budget UI rather than merging.`,
-            a: outTxn,
-            b: bestInflow,
-          });
-        }
-      }
+    for (const xfer of rawTransfers) {
+      rawRecords.push({
+        sortScore: Math.min(150, xfer.sortScore),
+        kind: 'unlinked_transfer',
+        confidence: xfer.confidence,
+        mergeable: false,
+        linkable: true,
+        dayGap: xfer.dayGap,
+        direction: 'transfer',
+        amountCents: xfer.amountCents,
+        budgetImpact: xfer.budgetImpact,
+        ...(xfer.ambiguousMatch ? { ambiguousMatch: true } : {}),
+        ...(xfer.bothSidesCategorized ? { bothSidesCategorized: true } : {}),
+        reason: xfer.reason,
+        a: xfer.outflow,
+        b: xfer.inflow,
+      });
     }
   }
 
   rawRecords.sort((x, y) => y.sortScore - x.sortScore);
+  const knownOutflowMerchantKeys = shield.buildOutflowMerchantKeys(eligible, ctx);
 
   const candidates: DuplicateCandidateRecord[] = rawRecords.slice(0, maxResults).map((rec, idx) => {
     const pairId = `D-${String(idx + 1).padStart(3, '0')}`;
     const { bucket } = bucketAmount(rec.amountCents, currency);
+    const sideOpts = {
+      maskIncome: rec.kind !== 'unlinked_transfer',
+      knownOutflowMerchantKeys,
+    };
 
     const view: DuplicateCandidateView = {
       pairId,
       kind: rec.kind,
       confidence: rec.confidence,
       mergeable: rec.mergeable,
+      linkable: rec.linkable,
       dayGap: rec.dayGap,
       direction: rec.direction,
       ...(!isStrict ? { amount: formatCurrency(Math.abs(rec.amountCents), currency) } : {}),
       amountBucket: bucket,
       ...(rec.bothHaveDistinctBankIds ? { bothHaveDistinctBankIds: true } : {}),
+      ...(rec.budgetImpact ? { budgetImpact: rec.budgetImpact } : {}),
+      ...(rec.ambiguousMatch ? { ambiguousMatch: true } : {}),
+      ...(rec.bothSidesCategorized ? { bothSidesCategorized: true } : {}),
       reason: rec.reason,
       transactions: [
-        summarizeSide(rec.a, ctx, shield),
-        summarizeSide(rec.b, ctx, shield),
+        summarizeSide(rec.a, ctx, shield, sideOpts),
+        summarizeSide(rec.b, ctx, shield, sideOpts),
       ],
     };
 
@@ -315,6 +313,64 @@ export function findDuplicateCandidates(
       view,
       transactionIds: [rec.a.id, rec.b.id],
       mergeable: rec.mergeable,
+      linkable: rec.linkable,
+      ...(rec.budgetImpact ? { budgetImpact: rec.budgetImpact } : {}),
+    };
+  });
+
+  return { candidates, excludedCount };
+}
+
+/**
+ * Locally scans transactions specifically for unlinked cross-account transfers,
+ * returning opaque pair records (T-001...) compatible with DuplicateSessionStore and transfers_link.
+ */
+export function findUnlinkedTransferCandidates(
+  transactions: ActualTransaction[],
+  ctx: LookupContext,
+  shield: PrivacyShield,
+  options: TransferDetectionOptions = {},
+): { candidates: DuplicateCandidateRecord[]; excludedCount: number } {
+  const isStrict = shield.mode === 'strict';
+  const currency = shield.currencySymbol;
+
+  const { candidates: rawTransfers, excludedCount } = detectRawUnlinkedTransfers(
+    transactions,
+    ctx,
+    shield,
+    options,
+  );
+
+  const candidates: DuplicateCandidateRecord[] = rawTransfers.map((xfer, idx) => {
+    const pairId = `T-${String(idx + 1).padStart(3, '0')}`;
+    const { bucket } = bucketAmount(xfer.amountCents, currency);
+
+    const view: DuplicateCandidateView = {
+      pairId,
+      kind: 'unlinked_transfer',
+      confidence: xfer.confidence,
+      mergeable: false,
+      linkable: true,
+      dayGap: xfer.dayGap,
+      direction: 'transfer',
+      ...(!isStrict ? { amount: formatCurrency(Math.abs(xfer.amountCents), currency) } : {}),
+      amountBucket: bucket,
+      budgetImpact: xfer.budgetImpact,
+      ...(xfer.ambiguousMatch ? { ambiguousMatch: true } : {}),
+      ...(xfer.bothSidesCategorized ? { bothSidesCategorized: true } : {}),
+      reason: xfer.reason,
+      transactions: [
+        summarizeSide(xfer.outflow, ctx, shield),
+        summarizeSide(xfer.inflow, ctx, shield),
+      ],
+    };
+
+    return {
+      view,
+      transactionIds: [xfer.outflow.id, xfer.inflow.id],
+      mergeable: false,
+      linkable: true,
+      budgetImpact: xfer.budgetImpact,
     };
   });
 
@@ -342,10 +398,10 @@ export class DuplicateSessionStore {
     this.nowFn = nowFn;
   }
 
-  create(records: DuplicateCandidateRecord[]): DuplicateSession {
+  create(records: DuplicateCandidateRecord[], prefix: 'dup' | 'xfer' = 'dup'): DuplicateSession {
     this.pruneExpired();
 
-    const sessionId = `dup_${randomBytes(12).toString('base64url')}`;
+    const sessionId = `${prefix}_${randomBytes(12).toString('base64url')}`;
     const now = this.nowFn();
     const session: DuplicateSession = {
       sessionId,
@@ -365,10 +421,43 @@ export class DuplicateSessionStore {
     if (!session || this.nowFn() > session.expiresAt) {
       this.sessions.delete(sessionId);
       throw new Error(
-        `Duplicate scan session "${sessionId}" not found or expired. Run duplicates_find again.`,
+        `Scan session "${sessionId}" not found or expired. Run duplicates_find or transfers_find again.`,
       );
     }
     return session;
+  }
+
+  /**
+   * Removes processed pairs (and any other pairs sharing a mutated transaction ID)
+   * without discarding unrelated remaining pairs in the same session.
+   */
+  removePairs(
+    sessionId: string,
+    pairIds: Iterable<string>,
+    touchedTransactionIds: Iterable<string> = [],
+  ): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+
+    for (const pairId of pairIds) {
+      session.pairsById.delete(pairId);
+    }
+
+    const touchedSet = new Set(touchedTransactionIds);
+    if (touchedSet.size > 0) {
+      for (const [pairId, record] of session.pairsById) {
+        if (
+          touchedSet.has(record.transactionIds[0]) ||
+          touchedSet.has(record.transactionIds[1])
+        ) {
+          session.pairsById.delete(pairId);
+        }
+      }
+    }
+
+    if (session.pairsById.size === 0) {
+      this.sessions.delete(sessionId);
+    }
   }
 
   delete(sessionId: string): void {

@@ -109,6 +109,7 @@ export function registerBankSyncTools(server: McpServer, deps: ServerDeps): void
           | {
               checkedDays: number;
               mergeableDuplicatesFound: number;
+              unlinkedTransfersFound: number;
               duplicateSessionId?: string;
               candidates: ReturnType<typeof findDuplicateCandidates>['candidates'][number]['view'][];
             }
@@ -127,14 +128,28 @@ export function registerBankSyncTools(server: McpServer, deps: ServerDeps): void
           });
 
           const mergeableCount = candidates.filter((c) => c.mergeable).length;
+          const unlinkedCount = candidates.filter((c) => c.linkable).length;
           const dupSession = candidates.length > 0 ? deps.duplicateStore.create(candidates) : null;
 
           postSyncDuplicates = {
             checkedDays: duplicateCheckDays,
             mergeableDuplicatesFound: mergeableCount,
+            unlinkedTransfersFound: unlinkedCount,
             ...(dupSession ? { duplicateSessionId: dupSession.sessionId } : {}),
             candidates: candidates.map((c) => c.view),
           };
+        }
+
+        const nextStepParts: string[] = [];
+        if (postSyncDuplicates && postSyncDuplicates.mergeableDuplicatesFound > 0) {
+          nextStepParts.push(
+            'Potential duplicates detected after bank sync! Review postSyncDuplicates.candidates and call duplicates_merge with duplicateSessionId if confirmed.',
+          );
+        }
+        if (postSyncDuplicates && postSyncDuplicates.unlinkedTransfersFound > 0) {
+          nextStepParts.push(
+            'Unlinked cross-account transfers detected after bank sync! Review postSyncDuplicates.candidates and call transfers_link with duplicateSessionId to link them as native transfers.',
+          );
         }
 
         return jsonToolResult({
@@ -149,12 +164,7 @@ export function registerBankSyncTools(server: McpServer, deps: ServerDeps): void
             updatedAccounts,
           },
           ...(postSyncDuplicates ? { postSyncDuplicates } : {}),
-          ...(postSyncDuplicates && postSyncDuplicates.mergeableDuplicatesFound > 0
-            ? {
-                nextStep:
-                  'Potential duplicates detected after bank sync! Review postSyncDuplicates.candidates and call duplicates_merge with duplicateSessionId if confirmed.',
-              }
-            : {}),
+          ...(nextStepParts.length > 0 ? { nextStep: nextStepParts.join(' ') } : {}),
         });
       } catch (error) {
         if (error instanceof SyncLockBusyError || error instanceof SyncCooldownError) {

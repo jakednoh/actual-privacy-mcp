@@ -10,7 +10,7 @@
 [![MCP](https://img.shields.io/badge/MCP-stdio-blue?style=flat-square)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)](LICENSE)
 
-Categorize transactions, learn native Actual rules, merge duplicates, forecast cashflow, and sync banks — **without sending raw transaction details to your LLM**.
+Categorize transactions, link transfers, edit categories & notes, learn native Actual rules, merge duplicates, forecast cashflow, and sync banks — **without sending raw transaction details, cities/postcodes, or income sources to your LLM**.
 
 </div>
 
@@ -24,12 +24,15 @@ Instead of dumping raw bank rows into your LLM context, `actual-privacy-mcp` res
 Your Actual Budget (stays local)               Sent to LLM (strict mode)
 ─────────────────────────────────              ─────────────────────────
 id:      12345678-abcd-...                     stubId:  "M-001"
-account: "Everyday Checking 12-3456"   ──▶     merchant: "WOOLWORTHS"
+account: "Everyday Checking 12-3456"   ──▶     merchant: "WOOLWORTHS NZ"
 date:    "2026-12-15"                          direction: "outflow"
 amount:  -$84.23                               amountBucket: "$50-$200"
 payee:   "VISA PURCHASE WOOLWORTHS             transactionCount: 2
-          CARD 4829 REF:998877"
+          AUCKLAND 1010 NZ CARD 4829
+          REF:998877"
 notes:   "Groceries for Alice's party"
+
+payee:   "ACME CORP PAYROLL" (+$3,200) ──▶     merchant: "Income" (incomeMasked: true)
 ```
 
 ---
@@ -37,11 +40,13 @@ notes:   "Groceries for Alice's party"
 ## Highlights
 
 - **Privacy-first AI categorization** — Matches local rules & history first, classifies opaque merchant stubs (`M-001`), and synthesizes permanent native Actual rules.
-- **Global Privacy Shield** — `strict` (default), `balanced`, or `full` across all tools, plus exclusions for sensitive categories, accounts, P2P transfers, and regex patterns.
+- **Global Privacy Shield** — `strict` (default), `balanced`, or `full` across all tools; strips cities & postcodes (keeping countries), masks income sources as `"Income"`, and excludes sensitive categories, accounts, P2P transfers, and regex patterns.
 - **Read-only by default** — Every write/delete requires `--enable-write` (`ACTUAL_READ_ONLY=false`) **and** a two-step preview → one-time `confirmToken`.
 - **Local analytics & forecasting** — Spending summaries, trends, anomaly alerts, subscription/price-hike detection, and 30/90-day cashflow & runway projections.
 - **Duplicate detection & native merge** — Separates true double-imports from distinct bank IDs and merges via Actual's `mergeTransactions` (preserving `imported_id`).
-- **Safe bank sync** — Cross-process mutex lock + cooldown + pre/post CRDT sync + automatic post-sync duplicate scan.
+- **Native transfer linking** — Detects unlinked cross-account transfers (e.g. bank-synced card payments or savings transfers) and links them natively while preserving both sides' `imported_id`.
+- **Opaque-handle transaction editing** — Look up specific transactions by merchant, date, or amount range (`TX-001...`) and update category, notes (replace/append/clear), payee, or cleared status via preview → confirm without exposing raw IDs or private notes.
+- **Safe bank sync** — Cross-process mutex lock + cooldown + pre/post CRDT sync + automatic post-sync duplicate and unlinked-transfer scan.
 
 ---
 
@@ -87,6 +92,8 @@ claude mcp add actual-budget \
 - *"Categorize my uncategorized transactions privately and propose rules for recurring merchants."*
 - *"Mine my transaction history for missing Actual Budget rules."*
 - *"Scan the last 90 days for duplicate transactions."*
+- *"Find and link my unlinked transfers between accounts from the last 90 days."*
+- *"Find my recent $400 ticket purchase, recategorize it, and append a note."*
 - *"Project my 30-day and 90-day cashflow and show my cash runway."*
 - *"Find any spending anomalies or subscription price increases this month."*
 - *"Run a safe bank sync and check if any duplicates came in."*
@@ -99,23 +106,28 @@ Set via `ACTUAL_PRIVACY_MODE` or `--privacy=strict|balanced|full`.
 
 | Mode | Notes | Payee PII | `list_transactions` | Categorization |
 | :--- | :--- | :--- | :--- | :--- |
-| **`strict`** *(default)* | Stripped | Scrubbed; P2P & account-only excluded | `YYYY-MM`, amount bucket, masked account alias, no raw ID | Opaque stubs (`M-001`), PII scrubbed |
-| **`balanced`** | Stripped* | Scrubbed | Exact date, exact amount, real account name | Opaque stubs (`M-001`), PII scrubbed |
+| **`strict`** *(default)* | Stripped | Scrubbed (cities, postcodes & income sources masked; countries kept); P2P & account-only excluded | `YYYY-MM`, amount bucket, masked account alias, no raw ID | Opaque stubs (`M-001`), PII/city/income masked |
+| **`balanced`** | Stripped* | Scrubbed (cities, postcodes & income sources masked; countries kept) | Exact date, exact amount, real account name | Opaque stubs (`M-001`), PII/city/income masked |
 | **`full`** | Shown | Unmodified | Unredacted *(for local LLMs)* | Opaque stubs (`M-001`), unscrubbed labels |
 
 <sub>*Set `ACTUAL_REDACT_NOTES=false` to show notes in `balanced` mode.</sub>
+
+**Automatic protections in `strict` & `balanced` modes:**
+- **Cities & postcodes stripped (countries kept):** Standalone city/suburb names and NZ/AU/US/UK/CA postcodes are scrubbed (e.g. `GRAND HOTEL AUCKLAND 1010 NZ` → `GRAND HOTEL NZ`), with optional extra locations via `ACTUAL_REDACTED_LOCATIONS`.
+- **Income sources masked as `"Income"`:** Categorized income transactions, positive-amount schedules, income-targeting rules, payroll keywords, `ACTUAL_INCOME_PATTERNS`, and uncategorized inflows with no prior outflows to that merchant are replaced with `"Income"` (while recognized retail refunds matching prior outflows pass through normally). `transactions_find` also blocks oracle-probing masked income names or redacted notes, and `categorize_preview` blocks rule synthesis on masked `"Income"` stubs.
 
 ---
 
 ## Tools & Prompts
 
-21 tools (with MCP `readOnlyHint` / `destructiveHint` annotations) and 2 workflow prompts:
+25 tools (with MCP `readOnlyHint` / `destructiveHint` annotations) and 2 workflow prompts:
 
 | Area | Tools |
 | :--- | :--- |
 | **Budget & Discovery** | `get_budget_overview`, `get_budget_month`, `list_transactions`, `list_rules`, `list_schedules`, `budget_set_amount`*, `sync_budget` |
+| **Transaction Lookup & Edit** | `transactions_find`, `transactions_update`* |
 | **AI Categorization** | `categorize_prepare`, `categorize_preview`, `categorize_apply`*, `rules_propose_from_history` |
-| **Duplicates & Sync** | `duplicates_find`, `duplicates_merge`*, `bank_sync_safe`* |
+| **Duplicates, Transfers & Sync** | `duplicates_find`, `duplicates_merge`*, `transfers_find`, `transfers_link`*, `bank_sync_safe`* |
 | **Rules** | `rule_create`*, `rule_delete`* |
 | **Analytics & Forecast** | `analytics_spending_summary`, `analytics_category_trends`, `analytics_anomalies`, `analytics_recurring`, `analytics_cashflow_forecast` |
 | **Built-in Prompts** | `privacy-categorize`, `monthly-budget-review` |
@@ -140,6 +152,8 @@ See [.env.example](.env.example) for a full template.
 | `ACTUAL_SENSITIVE_CATEGORIES` | — | Comma-separated category names to exclude |
 | `ACTUAL_SENSITIVE_ACCOUNTS` | — | Comma-separated account names to exclude |
 | `ACTUAL_SENSITIVE_PATTERNS` | — | Comma-separated regexes to redact/exclude |
+| `ACTUAL_REDACTED_LOCATIONS` | — | Extra comma-separated city/suburb names to strip (countries kept) |
+| `ACTUAL_INCOME_PATTERNS` | — | Extra comma-separated employer/payer regexes to mask as `"Income"` |
 | `ACTUAL_CURRENCY_SYMBOL` | `$` | Currency symbol for summaries & buckets |
 
 </details>

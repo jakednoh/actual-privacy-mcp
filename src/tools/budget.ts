@@ -1,7 +1,11 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { resolveEntityByName } from '../actual/types.js';
-import { dollarsToCents, formatCurrency } from '../privacy/scrubber.js';
+import {
+  dollarsToCents,
+  formatCurrency,
+  MASKED_INCOME_LABEL,
+} from '../privacy/scrubber.js';
 import { assertWriteAllowed } from '../safety/confirm-store.js';
 import {
   currentMonthString,
@@ -265,9 +269,10 @@ export function registerBudgetTools(server: McpServer, deps: ServerDeps): void {
         });
 
         filtered.sort((a, b) => b.date.localeCompare(a.date));
+        const knownOutflowMerchantKeys = deps.shield.buildOutflowMerchantKeys(rawTxns, ctx);
         const sliced = filtered
           .slice(0, limit)
-          .map((txn) => deps.shield.sanitizeTransaction(txn, ctx));
+          .map((txn) => deps.shield.sanitizeTransaction(txn, ctx, knownOutflowMerchantKeys));
 
         return jsonToolResult({
           privacyMode: deps.config.privacyMode,
@@ -306,29 +311,52 @@ export function registerBudgetTools(server: McpServer, deps: ServerDeps): void {
           deps.client.getRules(),
         ]);
 
-        const formatted = rules.slice(0, limit).map((rule) => ({
-          id: rule.id,
-          stage: rule.stage ?? 'default',
-          conditionsOp: rule.conditionsOp,
-          conditions: rule.conditions.map((c) => {
-            let resolvedValue = c.value;
-            if (c.field === 'payee' && typeof c.value === 'string') {
-              resolvedValue = ctx.payeesById.get(c.value)?.name ?? c.value;
-            } else if (c.field === 'category' && typeof c.value === 'string') {
-              resolvedValue = ctx.categoriesById.get(c.value)?.name ?? c.value;
-            }
-            return { field: c.field, op: c.op, value: resolvedValue };
-          }),
-          actions: rule.actions.map((a) => {
-            let resolvedValue = a.value;
-            if (a.field === 'payee' && typeof a.value === 'string') {
-              resolvedValue = ctx.payeesById.get(a.value)?.name ?? a.value;
-            } else if (a.field === 'category' && typeof a.value === 'string') {
-              resolvedValue = ctx.categoriesById.get(a.value)?.name ?? a.value;
-            }
-            return { op: a.op, field: a.field, value: resolvedValue };
-          }),
-        }));
+        const maskIncomeRules = deps.shield.mode !== 'full';
+
+        const formatted = rules.slice(0, limit).map((rule) => {
+          const targetsIncomeCategory =
+            maskIncomeRules &&
+            rule.actions.some(
+              (a) =>
+                a.op === 'set' &&
+                a.field === 'category' &&
+                typeof a.value === 'string' &&
+                Boolean(ctx.categoriesById.get(a.value)?.is_income),
+            );
+
+          return {
+            id: rule.id,
+            stage: rule.stage ?? 'default',
+            conditionsOp: rule.conditionsOp,
+            conditions: rule.conditions.map((c) => {
+              if (
+                targetsIncomeCategory &&
+                (c.field === 'payee' || c.field === 'imported_payee' || c.field === 'payee_name')
+              ) {
+                return { field: c.field, op: c.op, value: MASKED_INCOME_LABEL };
+              }
+              let resolvedValue = c.value;
+              if (c.field === 'payee' && typeof c.value === 'string') {
+                resolvedValue = ctx.payeesById.get(c.value)?.name ?? c.value;
+              } else if (c.field === 'category' && typeof c.value === 'string') {
+                resolvedValue = ctx.categoriesById.get(c.value)?.name ?? c.value;
+              }
+              return { field: c.field, op: c.op, value: resolvedValue };
+            }),
+            actions: rule.actions.map((a) => {
+              if (targetsIncomeCategory && a.field === 'payee') {
+                return { op: a.op, field: a.field, value: MASKED_INCOME_LABEL };
+              }
+              let resolvedValue = a.value;
+              if (a.field === 'payee' && typeof a.value === 'string') {
+                resolvedValue = ctx.payeesById.get(a.value)?.name ?? a.value;
+              } else if (a.field === 'category' && typeof a.value === 'string') {
+                resolvedValue = ctx.categoriesById.get(a.value)?.name ?? a.value;
+              }
+              return { op: a.op, field: a.field, value: resolvedValue };
+            }),
+          };
+        });
 
         return jsonToolResult({
           totalRules: rules.length,

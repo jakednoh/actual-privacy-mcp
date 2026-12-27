@@ -1,4 +1,5 @@
 import type { ActualRule, ActualTransaction } from '../actual/types.js';
+import { MASKED_INCOME_LABEL } from '../privacy/scrubber.js';
 import type { LookupContext, PrivacyShield } from '../privacy/shield.js';
 
 export interface LocalMatchOptions {
@@ -152,10 +153,12 @@ export function matchTransactionsLocally(
     if (matchedCategoryId) {
       const cat = ctx.categoriesById.get(matchedCategoryId);
       if (cat) {
+        const displayMerchant =
+          shield.mode !== 'full' && cat.is_income ? MASKED_INCOME_LABEL : scrub.scrubbed;
         matched.push({
           transaction: txn,
           merchantKey: scrub.merchantKey,
-          scrubbedMerchant: scrub.scrubbed,
+          scrubbedMerchant: displayMerchant,
           categoryId: cat.id,
           categoryName: cat.name,
           source: 'existing_rule',
@@ -171,10 +174,12 @@ export function matchTransactionsLocally(
     if (consensus) {
       const cat = ctx.categoriesById.get(consensus.categoryId);
       if (cat) {
+        const displayMerchant =
+          shield.mode !== 'full' && cat.is_income ? MASKED_INCOME_LABEL : scrub.scrubbed;
         matched.push({
           transaction: txn,
           merchantKey: scrub.merchantKey,
-          scrubbedMerchant: scrub.scrubbed,
+          scrubbedMerchant: displayMerchant,
           categoryId: cat.id,
           categoryName: cat.name,
           source: 'historical_consensus',

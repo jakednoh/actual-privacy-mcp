@@ -16,6 +16,7 @@ import type {
   ActualSchedule,
   ActualTransaction,
   IActualClient,
+  LinkTransferResult,
   TransactionUpdateFields,
 } from './types.js';
 
@@ -218,6 +219,16 @@ export class ActualApiClient implements IActualClient {
     });
   }
 
+  async linkTransfer(
+    fromTransactionId: string,
+    toTransactionId: string,
+  ): Promise<LinkTransferResult> {
+    return this.withLock(async () => {
+      await this.ensureConnected();
+      return linkTransferWithApi(fromTransactionId, toTransactionId);
+    });
+  }
+
   async getRules(): Promise<ActualRule[]> {
     return this.withLock(async () => {
       await this.ensureConnected();
@@ -386,26 +397,167 @@ export class ActualApiClient implements IActualClient {
   }
 
   private normalizeTransaction(raw: Record<string, unknown>): ActualTransaction {
-    const subs = Array.isArray(raw.subtransactions)
-      ? raw.subtransactions.map((s) => this.normalizeTransaction(s as Record<string, unknown>))
-      : undefined;
+    return normalizeRawTransaction(raw);
+  }
+}
 
+function normalizeRawTransaction(raw: Record<string, unknown>): ActualTransaction {
+  const subs = Array.isArray(raw.subtransactions)
+    ? raw.subtransactions.map((s) => normalizeRawTransaction(s as Record<string, unknown>))
+    : undefined;
+
+  return {
+    id: String(raw.id),
+    account: String(raw.account),
+    date: String(raw.date),
+    amount: Number(raw.amount ?? 0),
+    payee: raw.payee ? String(raw.payee) : null,
+    payee_name: raw.payee_name ? String(raw.payee_name) : null,
+    imported_payee: raw.imported_payee ? String(raw.imported_payee) : null,
+    category: raw.category ? String(raw.category) : null,
+    notes: raw.notes ? String(raw.notes) : null,
+    cleared: raw.cleared !== undefined ? Boolean(raw.cleared) : undefined,
+    imported_id: raw.imported_id ? String(raw.imported_id) : null,
+    is_parent: raw.is_parent !== undefined ? Boolean(raw.is_parent) : undefined,
+    is_child: raw.is_child !== undefined ? Boolean(raw.is_child) : undefined,
+    transfer_id: raw.transfer_id ? String(raw.transfer_id) : null,
+    subtransactions: subs,
+  };
+}
+
+/**
+ * Links two unlinked opposite-signed transactions across different accounts into a
+ * native Actual Budget transfer while preserving `imported_id` on both legs.
+ * Caller must ensure `@actual-app/api` is initialized with an open budget.
+ */
+export async function linkTransferWithApi(
+  fromTransactionId: string,
+  toTransactionId: string,
+): Promise<LinkTransferResult> {
+  if (!fromTransactionId || !toTransactionId || fromTransactionId === toTransactionId) {
+    throw new Error('Cannot link transfer: two distinct transaction IDs are required.');
+  }
+
+  const queryRes = (await api.aqlQuery(
+    api
+      .q('transactions')
+      .filter({ id: { $oneof: [fromTransactionId, toTransactionId] } })
+      .select('*')
+      .options({ splits: 'all' }),
+  )) as { data?: Array<Record<string, unknown>> };
+
+  const rows = (queryRes?.data ?? []).map((r) => normalizeRawTransaction(r));
+  const fromTxn = rows.find((t) => t.id === fromTransactionId);
+  const toTxn = rows.find((t) => t.id === toTransactionId);
+
+  if (!fromTxn || !toTxn) {
+    throw new Error(
+      'Cannot link transfer: one or both transactions no longer exist in Actual Budget.',
+    );
+  }
+  if (fromTxn.account === toTxn.account) {
+    throw new Error(
+      'Cannot link transfer: both transactions belong to the same account (use duplicates_merge instead).',
+    );
+  }
+  if (fromTxn.amount === 0 || toTxn.amount === 0 || fromTxn.amount !== -toTxn.amount) {
+    throw new Error(
+      'Cannot link transfer: transactions must have exact opposite non-zero amounts.',
+    );
+  }
+  if (fromTxn.transfer_id || toTxn.transfer_id) {
+    throw new Error(
+      'Cannot link transfer: one or both transactions are already linked as a transfer.',
+    );
+  }
+  if (fromTxn.is_parent || fromTxn.is_child || toTxn.is_parent || toTxn.is_child) {
+    throw new Error(
+      'Cannot link transfer: split parent/child transactions cannot be directly linked.',
+    );
+  }
+
+  const [payees, accounts] = await Promise.all([api.getPayees(), api.getAccounts()]);
+  const toTransferPayee = payees.find((p) => p.transfer_acct === toTxn.account);
+  const fromTransferPayee = payees.find((p) => p.transfer_acct === fromTxn.account);
+  if (!toTransferPayee || !fromTransferPayee) {
+    throw new Error(
+      'Cannot link transfer: missing Actual Budget system transfer payee for one of the accounts.',
+    );
+  }
+
+  const fromAccount = accounts.find((a) => a.id === fromTxn.account);
+  const toAccount = accounts.find((a) => a.id === toTxn.account);
+  const categoryCleared = Boolean(fromAccount?.offbudget) === Boolean(toAccount?.offbudget);
+
+  const originalPayee = fromTxn.payee ?? null;
+  const originalCategory = fromTxn.category ?? null;
+
+  // Step 1: Set transfer payee on the source transaction. Actual's transfer engine
+  // automatically inserts a synthetic counterpart in `toTxn.account` with `transfer_id = fromTxn.id`.
+  const updateResult = await api.updateTransaction(fromTxn.id, {
+    payee: toTransferPayee.id,
+  });
+
+  let syntheticId: string | null = null;
+  if (Array.isArray(updateResult)) {
+    for (const entry of updateResult) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        'id' in entry &&
+        entry.id === fromTxn.id &&
+        'transfer_id' in entry &&
+        typeof entry.transfer_id === 'string' &&
+        entry.transfer_id
+      ) {
+        syntheticId = entry.transfer_id;
+        break;
+      }
+    }
+  }
+
+  if (!syntheticId) {
+    const refreshed = (await api.aqlQuery(
+      api
+        .q('transactions')
+        .filter({ id: fromTxn.id })
+        .select(['id', 'transfer_id'])
+        .options({ splits: 'all' }),
+    )) as { data?: Array<{ id?: string; transfer_id?: string | null }> };
+    syntheticId = refreshed?.data?.[0]?.transfer_id ?? null;
+  }
+
+  if (!syntheticId) {
+    await api.updateTransaction(fromTxn.id, {
+      payee: originalPayee,
+      category: originalCategory,
+    } as Parameters<typeof api.updateTransaction>[1]);
+    throw new Error(
+      'Actual Budget did not create a linked transfer counterpart transaction.',
+    );
+  }
+
+  // Step 2: Merge the existing destination transaction with the newly created synthetic counterpart.
+  // Actual's native mergeTransactions preserves `toTxn`'s imported_id, date, cleared status, and notes,
+  // deletes the synthetic row, and wires `transfer_id` bidirectionally between `fromTxn` and `toTxn`.
+  try {
+    const keptToId = await api.mergeTransactions([toTxn.id, syntheticId]);
     return {
-      id: String(raw.id),
-      account: String(raw.account),
-      date: String(raw.date),
-      amount: Number(raw.amount ?? 0),
-      payee: raw.payee ? String(raw.payee) : null,
-      payee_name: raw.payee_name ? String(raw.payee_name) : null,
-      imported_payee: raw.imported_payee ? String(raw.imported_payee) : null,
-      category: raw.category ? String(raw.category) : null,
-      notes: raw.notes ? String(raw.notes) : null,
-      cleared: raw.cleared !== undefined ? Boolean(raw.cleared) : undefined,
-      imported_id: raw.imported_id ? String(raw.imported_id) : null,
-      is_parent: raw.is_parent !== undefined ? Boolean(raw.is_parent) : undefined,
-      is_child: raw.is_child !== undefined ? Boolean(raw.is_child) : undefined,
-      transfer_id: raw.transfer_id ? String(raw.transfer_id) : null,
-      subtransactions: subs,
+      fromTransactionId: fromTxn.id,
+      toTransactionId: keptToId,
+      syntheticTransactionId: syntheticId,
+      categoryCleared,
     };
+  } catch (mergeError) {
+    // Roll back Step 1 so Actual's removeTransfer deletes the synthetic row cleanly.
+    try {
+      await api.updateTransaction(fromTxn.id, {
+        payee: originalPayee,
+        category: originalCategory,
+      } as Parameters<typeof api.updateTransaction>[1]);
+    } catch {
+      // Best-effort rollback; rethrow original merge error.
+    }
+    throw mergeError;
   }
 }

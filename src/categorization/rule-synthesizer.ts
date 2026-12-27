@@ -21,6 +21,7 @@ export interface ProposedRule {
 const DISALLOWED_PATTERNS = new Set([
   'unknown',
   'unknown_merchant',
+  'income',
   '[p2p_transfer]',
   '[redacted]',
   '[card]',
@@ -174,7 +175,12 @@ export function proposeRulesFromHistory(
     if (!txn.category || txn.transfer_id || txn.is_parent || txn.is_child) {
       continue;
     }
-    if (!ctx.categoriesById.has(txn.category)) {
+    const category = ctx.categoriesById.get(txn.category);
+    if (!category) {
+      continue;
+    }
+    // Layer 1: Never expose income sources as proposed rule match patterns in strict/balanced modes
+    if (shield.mode !== 'full' && category.is_income) {
       continue;
     }
     const exclusion = shield.isExcludedTransaction(txn, ctx, { excludeP2P: true });

@@ -12,6 +12,7 @@ import type { DuplicateSessionStore } from '../duplicates/detector.js';
 import { buildLookupContext, type LookupContext, type PrivacyShield } from '../privacy/shield.js';
 import type { ConfirmationStore } from '../safety/confirm-store.js';
 import type { BankSyncLock } from '../safety/sync-lock.js';
+import type { TransactionSessionStore } from '../transactions/session-store.js';
 
 export interface ServerDeps {
   client: IActualClient;
@@ -20,6 +21,7 @@ export interface ServerDeps {
   confirmStore: ConfirmationStore;
   sessionStore: CategorizationSessionStore;
   duplicateStore: DuplicateSessionStore;
+  transactionStore: TransactionSessionStore;
   bankSyncLock: BankSyncLock;
 }
 

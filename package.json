@@ -1,6 +1,6 @@
 {
   "name": "actual-privacy-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Privacy-first Model Context Protocol (MCP) server for Actual Budget with anonymized AI categorization, native rule synthesis, safety confirmations, duplicate merging, cashflow forecasting, and safe bank sync.",
   "author": "jakednoh",
   "license": "MIT",
@@ -21,6 +21,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     ".env.example"
   ],

@@ -48,8 +48,7 @@ export function registerForecastTools(server: McpServer, deps: ServerDeps): void
             return !acct || !deps.shield.isExcludedAccount(acct);
           })
           .map((s) => {
-            const rawPayee = s.payee ? ctx.payeesById.get(s.payee)?.name : undefined;
-            const label = deps.shield.scrubMerchant(rawPayee || s.name || 'Scheduled').scrubbed;
+            const label = deps.shield.scrubScheduleLabel(s, ctx);
             const accountLabel = s.account
               ? isStrict
                 ? (ctx.accountAliasById.get(s.account) ?? 'Account')

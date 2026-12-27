@@ -133,6 +133,13 @@ export interface ActualBankSyncResult {
   updatedAccountIds: string[];
 }
 
+export interface LinkTransferResult {
+  fromTransactionId: string;
+  toTransactionId: string;
+  syntheticTransactionId: string;
+  categoryCleared: boolean;
+}
+
 export interface TransactionUpdateFields {
   category?: string | null;
   payee?: string | null;
@@ -153,6 +160,10 @@ export interface IActualClient {
   getAllTransactions(startDate: string, endDate: string, includeClosed?: boolean): Promise<ActualTransaction[]>;
   updateTransaction(id: string, fields: TransactionUpdateFields): Promise<void>;
   mergeTransactions(ids: [string, string]): Promise<string>;
+  linkTransfer(
+    fromTransactionId: string,
+    toTransactionId: string,
+  ): Promise<LinkTransferResult>;
   getRules(): Promise<ActualRule[]>;
   createRule(rule: ActualNewRule): Promise<ActualRule>;
   deleteRule(id: string): Promise<boolean>;

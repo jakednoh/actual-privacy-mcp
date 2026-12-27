@@ -17,6 +17,8 @@ export interface AppConfig {
   sensitiveCategories: string[];
   sensitiveAccounts: string[];
   sensitivePatterns: RegExp[];
+  redactedLocations: string[];
+  incomePatterns: RegExp[];
   confirmTokenTtlMs: number;
   categorizeSessionTtlMs: number;
 }
@@ -47,13 +49,13 @@ function parseCsv(value: string | undefined): string[] {
     .filter((item) => item.length > 0);
 }
 
-function compilePatterns(rawPatterns: string[]): RegExp[] {
+function compilePatterns(rawPatterns: string[], envVarName = 'ACTUAL_SENSITIVE_PATTERNS'): RegExp[] {
   return rawPatterns.map((pattern) => {
     try {
       return new RegExp(pattern, 'i');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`Invalid regex in ACTUAL_SENSITIVE_PATTERNS ("${pattern}"): ${message}`);
+      throw new Error(`Invalid regex in ${envVarName} ("${pattern}"): ${message}`);
     }
   });
 }
@@ -137,7 +139,15 @@ export function loadConfig(
     currencySymbol,
     sensitiveCategories: parseCsv(env.ACTUAL_SENSITIVE_CATEGORIES),
     sensitiveAccounts: parseCsv(env.ACTUAL_SENSITIVE_ACCOUNTS),
-    sensitivePatterns: compilePatterns(parseCsv(env.ACTUAL_SENSITIVE_PATTERNS)),
+    sensitivePatterns: compilePatterns(
+      parseCsv(env.ACTUAL_SENSITIVE_PATTERNS),
+      'ACTUAL_SENSITIVE_PATTERNS',
+    ),
+    redactedLocations: parseCsv(env.ACTUAL_REDACTED_LOCATIONS),
+    incomePatterns: compilePatterns(
+      parseCsv(env.ACTUAL_INCOME_PATTERNS),
+      'ACTUAL_INCOME_PATTERNS',
+    ),
     confirmTokenTtlMs: 10 * 60 * 1000,
     categorizeSessionTtlMs: 15 * 60 * 1000,
   };

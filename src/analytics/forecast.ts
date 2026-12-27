@@ -195,6 +195,7 @@ export function computeCashflowForecast(params: {
     if (scrub.merchantKey && scrub.merchantKey !== 'unknown') {
       scheduledMerchantKeys.add(scrub.merchantKey);
     }
+    const displayLabel = shield.scrubScheduleLabel(sched, ctx);
 
     const acctLabel = sched.account
       ? isStrict
@@ -208,7 +209,7 @@ export function computeCashflowForecast(params: {
       actualScheduleEvents += 1;
       rawEvents.push({
         source: 'actual_schedule',
-        label: scrub.scrubbed,
+        label: displayLabel,
         category: null,
         account: acctLabel,
         date: d,

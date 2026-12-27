@@ -71,6 +71,40 @@ describe('scrubMerchantText', () => {
     expect(res.isAccountOnly).toBe(true);
     expect(res.merchantKey).toBe('account_transfer');
   });
+
+  it('strips cities, suburbs, and postcodes while preserving countries and compound brand tokens', () => {
+    const hotel = scrubMerchantText('GRAND HARBOUR HOTEL AUCKLAND');
+    expect(hotel.scrubbed).toBe('GRAND HARBOUR HOTEL');
+    expect(hotel.redactedCategories).toContain('location');
+
+    const hotelWithPostcodeAndCountry = scrubMerchantText('GRAND HARBOUR HOTEL AUCKLAND 1010 NZ');
+    expect(hotelWithPostcodeAndCountry.scrubbed).toBe('GRAND HARBOUR HOTEL NZ');
+    expect(hotelWithPostcodeAndCountry.redactedCategories).toEqual(
+      expect.arrayContaining(['location', 'postcode']),
+    );
+
+    const auMerchant = scrubMerchantText('ACME COFFEE SYDNEY NSW 2000 AU');
+    expect(auMerchant.scrubbed).toBe('ACME COFFEE AU');
+
+    const ukMerchant = scrubMerchantText('PRET A MANGER LONDON SW1A 1AA UK');
+    expect(ukMerchant.scrubbed).toBe('PRET A MANGER UK');
+
+    const usMerchant = scrubMerchantText('BLUE BOTTLE SAN FRANCISCO CA 94107 USA');
+    expect(usMerchant.scrubbed).toBe('BLUE BOTTLE USA');
+
+    // Compound brand token stays intact while standalone city & IPY* prefix are stripped
+    const compound = scrubMerchantText('IPY*SYDNEYCLUB Sydney');
+    expect(compound.scrubbed).toBe('SYDNEYCLUB');
+
+    // Custom user-configured locations are stripped too
+    const customLoc = scrubMerchantText('LOCAL BAKERY GREY LYNN NZ', [], ['Grey Lynn']);
+    expect(customLoc.scrubbed).toBe('LOCAL BAKERY NZ');
+    expect(customLoc.redactedCategories).toContain('location');
+
+    // Countries (including Singapore) are preserved
+    const sg = scrubMerchantText('SINGAPORE AIRLINES SINGAPORE');
+    expect(sg.scrubbed).toBe('SINGAPORE AIRLINES SINGAPORE');
+  });
 });
 
 describe('bucketAmount', () => {

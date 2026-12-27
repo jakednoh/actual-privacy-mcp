@@ -13,12 +13,55 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
           cache: npm
-      - run: npm ci
-      - run: npm publish --provenance --access public
+
+      - name: Verify release tag and determine npm dist-tag
+        id: release_meta
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const tag = process.env.RELEASE_TAG || "";
+            const isPrerelease = process.env.IS_PRERELEASE === "true";
+
+            const match = tag.match(/^v(\d+\.\d+\.\d+(?:-(beta|rc)\.\d+)?)$/);
+            if (!match) {
+              console.error(`Invalid release tag "${tag}". Expected vX.Y.Z, vX.Y.Z-beta.N, or vX.Y.Z-rc.N.`);
+              process.exit(1);
+            }
+
+            const [, tagVersion, preTag] = match;
+            if (tagVersion !== pkg.version) {
+              console.error(`Tag version "${tagVersion}" does not match package.json version "${pkg.version}".`);
+              process.exit(1);
+            }
+
+            if (preTag && !isPrerelease) {
+              console.error(`Tag "${tag}" is a prerelease version and must be marked as a GitHub Pre-release.`);
+              process.exit(1);
+            }
+            if (!preTag && isPrerelease) {
+              console.error(`Tag "${tag}" is a stable version and must not be marked as a GitHub Pre-release.`);
+              process.exit(1);
+            }
+
+            const distTag = preTag || "latest";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `dist_tag=${distTag}\n`);
+            console.log(`Verified ${tag} -> npm dist-tag "${distTag}"`);
+          '
+
+      - name: Ensure npm supports OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - run: npm ci
+
+      - name: Publish to npm (${{ steps.release_meta.outputs.dist_tag }})
+        run: npm publish --provenance --access public --tag "${{ steps.release_meta.outputs.dist_tag }}"

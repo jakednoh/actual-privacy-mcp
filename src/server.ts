@@ -15,6 +15,9 @@ import type { ServerDeps } from './tools/context.js';
 import { registerDuplicateTools } from './tools/duplicates.js';
 import { registerForecastTools } from './tools/forecast.js';
 import { registerRuleTools } from './tools/rules.js';
+import { registerTransactionTools } from './tools/transactions.js';
+import { registerTransferTools } from './tools/transfers.js';
+import { TransactionSessionStore } from './transactions/session-store.js';
 
 export interface CreateServerOptions {
   client: IActualClient;
@@ -22,6 +25,7 @@ export interface CreateServerOptions {
   confirmStore?: ConfirmationStore;
   sessionStore?: CategorizationSessionStore;
   duplicateStore?: DuplicateSessionStore;
+  transactionStore?: TransactionSessionStore;
   bankSyncLock?: BankSyncLock;
 }
 
@@ -42,6 +46,9 @@ export function createMcpServer(options: CreateServerOptions): {
   const duplicateStore =
     options.duplicateStore ??
     new DuplicateSessionStore(options.config.categorizeSessionTtlMs);
+  const transactionStore =
+    options.transactionStore ??
+    new TransactionSessionStore(options.config.categorizeSessionTtlMs);
   const bankSyncLock =
     options.bankSyncLock ?? new BankSyncLock({ lockDir: options.config.dataDir });
 
@@ -52,19 +59,22 @@ export function createMcpServer(options: CreateServerOptions): {
     confirmStore,
     sessionStore,
     duplicateStore,
+    transactionStore,
     bankSyncLock,
   };
 
   const server = new McpServer({
     name: 'actual-privacy-mcp',
-    version: '0.1.0',
+    version: '0.2.0',
   });
 
   registerBudgetTools(server, deps);
+  registerTransactionTools(server, deps);
   registerCategorizeTools(server, deps);
   registerRuleTools(server, deps);
   registerAnalyticsTools(server, deps);
   registerDuplicateTools(server, deps);
+  registerTransferTools(server, deps);
   registerForecastTools(server, deps);
   registerBankSyncTools(server, deps);
   registerPrompts(server);

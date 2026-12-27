@@ -2,12 +2,15 @@ import type {
   ActualAccount,
   ActualCategory,
   ActualPayee,
+  ActualSchedule,
   ActualTransaction,
 } from '../actual/types.js';
 import type { AppConfig, PrivacyMode } from '../config.js';
 import {
   bucketAmount,
   formatCurrency,
+  isIncomeKeywordText,
+  MASKED_INCOME_LABEL,
   scrubMerchantText,
   type ScrubResult,
 } from './scrubber.js';
@@ -46,16 +49,18 @@ export interface SanitizedTransaction {
 
 export interface MerchantStub {
   stubId: string; // Opaque ID like M-001
-  merchant: string; // Scrubbed merchant label
+  merchant: string; // Scrubbed merchant label (or "Income" when income-masked)
   direction: 'inflow' | 'outflow' | 'mixed';
   amountBucket: string;
   transactionCount: number;
+  incomeMasked?: boolean;
 }
 
 export interface MerchantStubGroup {
   stub: MerchantStub;
   merchantKey: string;
   sampleRawPattern: string;
+  isIncomeMasked: boolean;
   transactions: ActualTransaction[];
 }
 
@@ -115,7 +120,7 @@ export class PrivacyShield {
   scrubMerchant(raw: string | null | undefined): ScrubResult {
     if (this.config.privacyMode === 'full') {
       const text = (raw ?? '').trim() || 'UNKNOWN_MERCHANT';
-      const base = scrubMerchantText(text, []);
+      const base = scrubMerchantText(text, [], []);
       return {
         scrubbed: text,
         merchantKey: base.merchantKey,
@@ -124,7 +129,107 @@ export class PrivacyShield {
         redactedCategories: [],
       };
     }
-    return scrubMerchantText(raw, this.config.sensitivePatterns);
+    return scrubMerchantText(raw, this.config.sensitivePatterns, this.config.redactedLocations);
+  }
+
+  /**
+   * Builds a local lookup set of merchant keys that have appeared as outflows in
+   * transaction history, used by Layer 2A to distinguish retail refunds from
+   * sensitive income sources.
+   */
+  buildOutflowMerchantKeys(
+    transactions: ActualTransaction[],
+    ctx: LookupContext,
+  ): Set<string> {
+    const keys = new Set<string>();
+    for (const txn of transactions) {
+      if (txn.amount >= 0 || txn.transfer_id || txn.is_parent) continue;
+      const raw = this.getRawMerchantText(txn, ctx);
+      const scrub = this.scrubMerchant(raw);
+      if (
+        scrub.merchantKey &&
+        scrub.merchantKey !== 'unknown' &&
+        !scrub.isP2P &&
+        !scrub.isAccountOnly
+      ) {
+        keys.add(scrub.merchantKey);
+      }
+    }
+    return keys;
+  }
+
+  /**
+   * Determines whether a transaction's payer/merchant should be masked as "Income"
+   * under Layer 1 (already-categorized income) or Layer 2A (smart refund vs. income
+   * split for uncategorized inflows + payroll/income keywords + ACTUAL_INCOME_PATTERNS).
+   * Active in both `strict` and `balanced` modes; disabled in `full` mode.
+   */
+  isIncomeSourceTransaction(
+    txn: ActualTransaction,
+    ctx: LookupContext,
+    knownOutflowMerchantKeys?: ReadonlySet<string>,
+  ): boolean {
+    if (this.config.privacyMode === 'full') return false;
+    if (txn.transfer_id) return false;
+
+    const category = txn.category ? ctx.categoriesById.get(txn.category) : undefined;
+    // Layer 1: Any transaction categorized under an Actual `is_income` category
+    if (category?.is_income) {
+      return true;
+    }
+
+    if (txn.amount <= 0) {
+      return false;
+    }
+
+    const raw = this.getRawMerchantText(txn, ctx);
+    const notes = txn.notes ?? '';
+
+    // Explicit user-configured income patterns
+    for (const pattern of this.config.incomePatterns) {
+      if (pattern.test(raw) || (notes && pattern.test(notes))) {
+        return true;
+      }
+    }
+
+    // Payroll / salary / dividend / tax / benefit keywords always indicate income
+    if (isIncomeKeywordText(raw)) {
+      return true;
+    }
+
+    // Already categorized into an expense category (e.g., refund under Groceries/Shopping)
+    if (category && !category.is_income) {
+      return false;
+    }
+
+    // Layer 2A: Uncategorized inflow — allow through only if it matches a known retail outflow merchant (refund)
+    if (knownOutflowMerchantKeys) {
+      const scrub = this.scrubMerchant(raw);
+      if (
+        scrub.merchantKey &&
+        scrub.merchantKey !== 'unknown' &&
+        !scrub.isP2P &&
+        !scrub.isAccountOnly &&
+        knownOutflowMerchantKeys.has(scrub.merchantKey)
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Returns a privacy-safe label for an Actual Budget schedule (Layer 1: masks
+   * positive-amount/inflow schedules as "Income" in strict & balanced modes).
+   */
+  scrubScheduleLabel(schedule: ActualSchedule, ctx: LookupContext): string {
+    const rawPayee = schedule.payee ? ctx.payeesById.get(schedule.payee)?.name : undefined;
+    const rawLabel = (rawPayee || schedule.name || 'Scheduled Transaction').trim();
+    if (this.config.privacyMode !== 'full' && schedule.amountCents > 0) {
+      return MASKED_INCOME_LABEL;
+    }
+    return this.scrubMerchant(rawLabel).scrubbed;
   }
 
   /** Checks whether a transaction should be withheld from LLM context due to exclusions. */
@@ -196,7 +301,11 @@ export class PrivacyShield {
     };
   }
 
-  sanitizeTransaction(txn: ActualTransaction, ctx: LookupContext): SanitizedTransaction {
+  sanitizeTransaction(
+    txn: ActualTransaction,
+    ctx: LookupContext,
+    knownOutflowMerchantKeys?: ReadonlySet<string>,
+  ): SanitizedTransaction {
     const rawMerchant = this.getRawMerchantText(txn, ctx);
     const categoryName = txn.category ? (ctx.categoriesById.get(txn.category)?.name ?? null) : null;
     const redactedFields: string[] = [];
@@ -218,8 +327,13 @@ export class PrivacyShield {
       };
     }
 
-    const scrub = scrubMerchantText(rawMerchant, this.config.sensitivePatterns);
-    if (scrub.redactedCategories.length > 0) {
+    const isIncome = this.isIncomeSourceTransaction(txn, ctx, knownOutflowMerchantKeys);
+    const scrub = isIncome ? null : this.scrubMerchant(rawMerchant);
+    const displayMerchant = isIncome ? MASKED_INCOME_LABEL : (scrub?.scrubbed ?? 'UNKNOWN_MERCHANT');
+
+    if (isIncome) {
+      redactedFields.push('income_source');
+    } else if (scrub && scrub.redactedCategories.length > 0) {
       redactedFields.push(...scrub.redactedCategories.map((c) => `merchant:${c}`));
     }
 
@@ -232,7 +346,7 @@ export class PrivacyShield {
         id: txn.id,
         date: txn.date,
         account: accountName,
-        merchant: scrub.scrubbed,
+        merchant: displayMerchant,
         category: categoryName,
         direction: txn.amount >= 0 ? 'inflow' : 'outflow',
         amount: formatCurrency(txn.amount, this.config.currencySymbol),
@@ -255,7 +369,7 @@ export class PrivacyShield {
     return {
       date: txn.date.slice(0, 7),
       account: accountAlias,
-      merchant: scrub.scrubbed,
+      merchant: displayMerchant,
       category: categoryName,
       direction,
       amountBucket: bucket,
@@ -267,39 +381,55 @@ export class PrivacyShield {
   /**
    * Deduplicates uncategorized transactions into opaque, PII-scrubbed merchant stubs
    * for minimal-disclosure LLM classification.
+   * Masked income inflows are kept as separate per-payer stubs labeled "Income".
    */
   buildMerchantStubs(
     transactions: ActualTransaction[],
     ctx: LookupContext,
+    knownOutflowMerchantKeys?: ReadonlySet<string>,
   ): MerchantStubGroup[] {
     const groups = new Map<
       string,
       {
         scrubbedLabels: Map<string, number>;
         rawPatterns: Map<string, number>;
+        isIncomeMasked: boolean;
         transactions: ActualTransaction[];
       }
     >();
 
     for (const txn of transactions) {
       const rawMerchant = this.getRawMerchantText(txn, ctx);
-      const scrub = scrubMerchantText(rawMerchant, this.config.sensitivePatterns);
-      const key = scrub.merchantKey;
+      const scrub = this.scrubMerchant(rawMerchant);
+      const isIncome = this.isIncomeSourceTransaction(txn, ctx, knownOutflowMerchantKeys);
+      const key = isIncome ? `income::${scrub.merchantKey}` : scrub.merchantKey;
 
       let entry = groups.get(key);
       if (!entry) {
         entry = {
           scrubbedLabels: new Map(),
           rawPatterns: new Map(),
+          isIncomeMasked: isIncome,
           transactions: [],
         };
         groups.set(key, entry);
       }
 
-      entry.scrubbedLabels.set(scrub.scrubbed, (entry.scrubbedLabels.get(scrub.scrubbed) ?? 0) + 1);
-      const rawKey = (txn.imported_payee || rawMerchant).trim();
-      if (rawKey) {
-        entry.rawPatterns.set(rawKey, (entry.rawPatterns.get(rawKey) ?? 0) + 1);
+      if (isIncome) {
+        entry.isIncomeMasked = true;
+        entry.scrubbedLabels.set(
+          MASKED_INCOME_LABEL,
+          (entry.scrubbedLabels.get(MASKED_INCOME_LABEL) ?? 0) + 1,
+        );
+      } else {
+        entry.scrubbedLabels.set(
+          scrub.scrubbed,
+          (entry.scrubbedLabels.get(scrub.scrubbed) ?? 0) + 1,
+        );
+        const rawKey = (txn.imported_payee || rawMerchant).trim();
+        if (rawKey) {
+          entry.rawPatterns.set(rawKey, (entry.rawPatterns.get(rawKey) ?? 0) + 1);
+        }
       }
       entry.transactions.push(txn);
     }
@@ -318,11 +448,13 @@ export class PrivacyShield {
       const stubId = `M-${String(idx).padStart(3, '0')}`;
       idx += 1;
 
-      const topLabel =
-        [...entry.scrubbedLabels.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ??
-        'UNKNOWN_MERCHANT';
-      const topRaw =
-        [...entry.rawPatterns.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? topLabel;
+      const topLabel = entry.isIncomeMasked
+        ? MASKED_INCOME_LABEL
+        : ([...entry.scrubbedLabels.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ??
+          'UNKNOWN_MERCHANT');
+      const topRaw = entry.isIncomeMasked
+        ? MASKED_INCOME_LABEL
+        : ([...entry.rawPatterns.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? topLabel);
 
       const hasInflow = entry.transactions.some((t) => t.amount >= 0);
       const hasOutflow = entry.transactions.some((t) => t.amount < 0);
@@ -344,9 +476,11 @@ export class PrivacyShield {
           direction,
           amountBucket: bucket,
           transactionCount: entry.transactions.length,
+          ...(entry.isIncomeMasked ? { incomeMasked: true } : {}),
         },
         merchantKey,
         sampleRawPattern: topRaw,
+        isIncomeMasked: entry.isIncomeMasked,
         transactions: entry.transactions,
       });
     }

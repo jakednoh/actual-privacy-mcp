@@ -144,7 +144,16 @@ export function registerCategorizeTools(server: McpServer, deps: ServerDeps): vo
         );
 
         // Tier 1: Deduplicate remaining transactions into opaque PII-scrubbed merchant stubs
-        const allStubGroups = deps.shield.buildMerchantStubs(unmatched, ctx);
+        // Layer 2A: Build local outflow merchant history to distinguish retail refunds from income sources
+        const knownOutflowMerchantKeys = deps.shield.buildOutflowMerchantKeys(
+          [...historyTxns, ...windowTxns],
+          ctx,
+        );
+        const allStubGroups = deps.shield.buildMerchantStubs(
+          unmatched,
+          ctx,
+          knownOutflowMerchantKeys,
+        );
         const stubGroups = allStubGroups.slice(0, maxStubs);
 
         const session = deps.sessionStore.create({
@@ -175,8 +184,17 @@ export function registerCategorizeTools(server: McpServer, deps: ServerDeps): vo
           expiresAt: new Date(session.expiresAt).toISOString(),
           privacyGuarantees: {
             mode: deps.config.privacyMode,
-            withheldFields: ['transactionIds', 'exactDates', 'exactAmounts', 'notes', 'accountNames'],
-            piiScrubbed: true,
+            withheldFields: [
+              'transactionIds',
+              'exactDates',
+              'exactAmounts',
+              'notes',
+              'accountNames',
+              ...(deps.config.privacyMode !== 'full'
+                ? ['citiesAndPostcodes', 'incomeSources']
+                : []),
+            ],
+            piiScrubbed: deps.config.privacyMode !== 'full',
           },
           summary: {
             totalUncategorizedScanned: candidates.length,
@@ -304,44 +322,54 @@ export function registerCategorizeTools(server: McpServer, deps: ServerDeps): vo
 
           let ruleStatus = 'not_requested';
           if (assignment.createRule) {
-            const matchValue = assignment.rulePattern?.trim()
-              ? extractRuleMatchPattern(assignment.rulePattern)
-              : extractRuleMatchPattern(group.stub.merchant);
-
-            if (!matchValue) {
-              ruleStatus = 'skipped_unsafe_pattern';
+            if (group.isIncomeMasked) {
+              ruleStatus = 'skipped_income_source_privacy';
               skippedRules.push({
                 stubId: assignment.stubId,
                 merchant: group.stub.merchant,
-                reason: 'Merchant pattern is too short or generic for a safe automatic rule.',
+                reason:
+                  'Income source names are masked as "Income" for privacy; create income rules directly in Actual Budget.',
               });
             } else {
-              const conflict = detectRuleConflict(
-                existingRules,
-                'imported_payee',
-                matchValue,
-                targetCat.id,
-                ctx,
-              );
-              if (conflict) {
-                ruleStatus = 'skipped_existing_rule_conflict';
+              const matchValue = assignment.rulePattern?.trim()
+                ? extractRuleMatchPattern(assignment.rulePattern)
+                : extractRuleMatchPattern(group.stub.merchant);
+
+              if (!matchValue) {
+                ruleStatus = 'skipped_unsafe_pattern';
                 skippedRules.push({
                   stubId: assignment.stubId,
                   merchant: group.stub.merchant,
-                  reason: conflict.reason,
+                  reason: 'Merchant pattern is too short or generic for a safe automatic rule.',
                 });
               } else {
-                ruleStatus = `will_create (imported_payee contains "${matchValue}")`;
-                rulesToCreate.push({
-                  matchField: 'imported_payee',
-                  matchOp: 'contains',
+                const conflict = detectRuleConflict(
+                  existingRules,
+                  'imported_payee',
                   matchValue,
-                  categoryId: targetCat.id,
-                  categoryName: targetCat.name,
-                  cleanPayeeName: assignment.cleanPayeeName?.trim() || undefined,
-                  stage: assignment.cleanPayeeName ? 'pre' : 'default',
-                  supportingTransactionCount: group.transactions.length,
-                });
+                  targetCat.id,
+                  ctx,
+                );
+                if (conflict) {
+                  ruleStatus = 'skipped_existing_rule_conflict';
+                  skippedRules.push({
+                    stubId: assignment.stubId,
+                    merchant: group.stub.merchant,
+                    reason: conflict.reason,
+                  });
+                } else {
+                  ruleStatus = `will_create (imported_payee contains "${matchValue}")`;
+                  rulesToCreate.push({
+                    matchField: 'imported_payee',
+                    matchOp: 'contains',
+                    matchValue,
+                    categoryId: targetCat.id,
+                    categoryName: targetCat.name,
+                    cleanPayeeName: assignment.cleanPayeeName?.trim() || undefined,
+                    stage: assignment.cleanPayeeName ? 'pre' : 'default',
+                    supportingTransactionCount: group.transactions.length,
+                  });
+                }
               }
             }
           }

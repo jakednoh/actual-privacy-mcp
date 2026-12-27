@@ -107,7 +107,19 @@ export function registerDuplicateTools(server: McpServer, deps: ServerDeps): voi
         const session = deps.duplicateStore.create(candidates);
 
         const sameAccountCount = candidates.filter((c) => c.mergeable).length;
-        const unlinkedTransferCount = candidates.filter((c) => !c.mergeable).length;
+        const unlinkedTransferCount = candidates.filter((c) => c.linkable).length;
+
+        const nextStepParts: string[] = [];
+        if (sameAccountCount > 0) {
+          nextStepParts.push(
+            'Review mergeable candidates (especially those with bothHaveDistinctBankIds=true) and call duplicates_merge with sessionId and chosen pairIds to preview and obtain a confirmToken.',
+          );
+        }
+        if (unlinkedTransferCount > 0) {
+          nextStepParts.push(
+            'Review unlinked_transfer candidates and call transfers_link with the same sessionId and chosen pairIds to link them as native Actual Budget transfers.',
+          );
+        }
 
         return jsonToolResult({
           sessionId: session.sessionId,
@@ -123,9 +135,9 @@ export function registerDuplicateTools(server: McpServer, deps: ServerDeps): voi
           },
           candidates: candidates.map((c) => c.view),
           nextStep:
-            sameAccountCount > 0
-              ? 'Review mergeable candidates (especially those with bothHaveDistinctBankIds=true). Call duplicates_merge with sessionId and chosen pairIds to preview and obtain a confirmToken.'
-              : 'No same-account mergeable duplicates found in this date range.',
+            nextStepParts.length > 0
+              ? nextStepParts.join(' ')
+              : 'No same-account mergeable duplicates or unlinked transfers found in this date range.',
         });
       } catch (error) {
         return errorToolResult(error);
@@ -172,7 +184,7 @@ export function registerDuplicateTools(server: McpServer, deps: ServerDeps): voi
           }
           if (!record.mergeable) {
             throw new Error(
-              `Pair "${pairId}" (${record.view.kind}) spans two accounts and cannot be merged with mergeTransactions. Link it as a Transfer in the Actual Budget UI instead.`,
+              `Pair "${pairId}" (${record.view.kind}) spans two accounts and cannot be merged with mergeTransactions. Call transfers_link with the same sessionId and pairId to link it as a native Actual Budget transfer instead.`,
             );
           }
           if (record.view.bothHaveDistinctBankIds) {
@@ -222,12 +234,16 @@ export function registerDuplicateTools(server: McpServer, deps: ServerDeps): voi
         );
 
         let mergedCount = 0;
+        const succeededPairIds: string[] = [];
+        const succeededTxnIds: string[] = [];
         const errors: string[] = [];
 
         for (const pair of verified.pairs) {
           try {
             await deps.client.mergeTransactions(pair.transactionIds);
             mergedCount += 1;
+            succeededPairIds.push(pair.pairId);
+            succeededTxnIds.push(pair.transactionIds[0], pair.transactionIds[1]);
           } catch (err) {
             errors.push(
               `Failed to merge ${pair.pairId} (${pair.merchant}): ${
@@ -237,8 +253,14 @@ export function registerDuplicateTools(server: McpServer, deps: ServerDeps): voi
           }
         }
 
-        await deps.client.sync();
-        deps.duplicateStore.delete(verified.sessionId);
+        if (mergedCount > 0) {
+          await deps.client.sync();
+          deps.duplicateStore.removePairs(
+            verified.sessionId,
+            succeededPairIds,
+            succeededTxnIds,
+          );
+        }
 
         return jsonToolResult({
           status: errors.length === 0 ? 'merged' : 'merged_with_errors',

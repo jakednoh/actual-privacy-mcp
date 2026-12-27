@@ -10,6 +10,7 @@ import type {
   ActualSchedule,
   ActualTransaction,
   IActualClient,
+  LinkTransferResult,
   TransactionUpdateFields,
 } from '../../src/actual/types.js';
 import type { AppConfig } from '../../src/config.js';
@@ -27,6 +28,8 @@ export function makeTestConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     sensitiveCategories: ['Medical'],
     sensitiveAccounts: ['Private Vault'],
     sensitivePatterns: [/PRIVATE_CLINIC/i],
+    redactedLocations: [],
+    incomePatterns: [],
     confirmTokenTtlMs: 10 * 60 * 1000,
     categorizeSessionTtlMs: 15 * 60 * 1000,
     ...overrides,
@@ -51,6 +54,7 @@ export class MockActualClient implements IActualClient {
   onBankSync?: (accountId?: string) => Promise<ActualBankSyncResult> | ActualBankSyncResult;
   updatedTransactions: Array<{ id: string; fields: TransactionUpdateFields }> = [];
   mergedTransactionPairs: Array<[string, string]> = [];
+  linkedTransferPairs: Array<[string, string]> = [];
   createdRules: ActualRule[] = [];
   deletedRuleIds: string[] = [];
   budgetUpdates: Array<{ month: string; categoryId: string; amountCents: number }> = [];
@@ -157,6 +161,61 @@ export class MockActualClient implements IActualClient {
     this.state.transactions = this.state.transactions.filter((t) => t.id !== id2);
     this.mergedTransactionPairs.push([id1, id2]);
     return id1;
+  }
+
+  async linkTransfer(
+    fromTransactionId: string,
+    toTransactionId: string,
+  ): Promise<LinkTransferResult> {
+    const fromTxn = this.state.transactions.find((t) => t.id === fromTransactionId);
+    const toTxn = this.state.transactions.find((t) => t.id === toTransactionId);
+    if (!fromTxn || !toTxn) {
+      throw new Error(
+        'Cannot link transfer: one or both transactions no longer exist in Actual Budget.',
+      );
+    }
+    if (fromTxn.account === toTxn.account) {
+      throw new Error('Cannot link transfer: both transactions belong to the same account.');
+    }
+    if (fromTxn.amount === 0 || toTxn.amount === 0 || fromTxn.amount !== -toTxn.amount) {
+      throw new Error(
+        'Cannot link transfer: transactions must have exact opposite non-zero amounts.',
+      );
+    }
+    if (fromTxn.transfer_id || toTxn.transfer_id) {
+      throw new Error(
+        'Cannot link transfer: one or both transactions are already linked as a transfer.',
+      );
+    }
+
+    const toTransferPayee = this.state.payees.find((p) => p.transfer_acct === toTxn.account);
+    const fromTransferPayee = this.state.payees.find((p) => p.transfer_acct === fromTxn.account);
+    if (!toTransferPayee || !fromTransferPayee) {
+      throw new Error(
+        'Cannot link transfer: missing Actual Budget system transfer payee for one of the accounts.',
+      );
+    }
+
+    const fromAcct = this.state.accounts.find((a) => a.id === fromTxn.account);
+    const toAcct = this.state.accounts.find((a) => a.id === toTxn.account);
+    const categoryCleared = Boolean(fromAcct?.offbudget) === Boolean(toAcct?.offbudget);
+
+    fromTxn.payee = toTransferPayee.id;
+    fromTxn.transfer_id = toTxn.id;
+    toTxn.payee = fromTransferPayee.id;
+    toTxn.transfer_id = fromTxn.id;
+    if (categoryCleared) {
+      fromTxn.category = null;
+      toTxn.category = null;
+    }
+
+    this.linkedTransferPairs.push([fromTransactionId, toTransactionId]);
+    return {
+      fromTransactionId: fromTxn.id,
+      toTransactionId: toTxn.id,
+      syntheticTransactionId: `synth-${this.nextId++}`,
+      categoryCleared,
+    };
   }
 
   async getRules(): Promise<ActualRule[]> {
@@ -334,5 +393,8 @@ export function defaultPayees(): ActualPayee[] {
   return [
     { id: 'payee-woolworths', name: 'Woolworths', transfer_acct: null },
     { id: 'payee-netflix', name: 'Netflix', transfer_acct: null },
+    { id: 'payee-xfer-checking', name: '', transfer_acct: 'acct-checking' },
+    { id: 'payee-xfer-credit', name: '', transfer_acct: 'acct-credit' },
+    { id: 'payee-xfer-private', name: '', transfer_acct: 'acct-private' },
   ];
 }

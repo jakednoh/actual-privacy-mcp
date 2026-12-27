@@ -150,4 +150,92 @@ describe('PrivacyShield global modes', () => {
     expect(serializedStubs).not.toContain('1111');
     expect(serializedStubs).not.toContain('992233');
   });
+
+  it('masks Layer 1 income and Layer 2A unknown inflows as "Income" in strict and balanced modes while allowing retail refunds', () => {
+    const historyOutflows: ActualTransaction[] = [
+      {
+        id: 'hist-amazon',
+        account: 'acct-credit',
+        date: '2026-11-15',
+        amount: -8900,
+        imported_payee: 'AMAZON MARKETPLACE US',
+        category: 'cat-groceries',
+      },
+    ];
+
+    const incomeTxn: ActualTransaction = {
+      id: 'inc-salary',
+      account: 'acct-checking',
+      date: '2026-12-01',
+      amount: 450000,
+      imported_payee: 'SECRET EMPLOYER CORP',
+      category: 'cat-salary',
+    };
+    const unknownInflow: ActualTransaction = {
+      id: 'inc-northstar',
+      account: 'acct-checking',
+      date: '2026-12-10',
+      amount: 12500,
+      imported_payee: 'NORTHSTAR PAYOUTS LIMITED',
+    };
+    const secondUnknownInflow: ActualTransaction = {
+      id: 'inc-client',
+      account: 'acct-checking',
+      date: '2026-12-11',
+      amount: 250000,
+      imported_payee: 'FREELANCE CLIENT PTY',
+    };
+    const retailRefund: ActualTransaction = {
+      id: 'ref-amazon',
+      account: 'acct-credit',
+      date: '2026-12-12',
+      amount: 8900,
+      imported_payee: 'AMAZON MARKETPLACE US',
+    };
+
+    for (const mode of ['strict', 'balanced'] as const) {
+      const shield = new PrivacyShield(makeTestConfig({ privacyMode: mode }));
+      const outflowKeys = shield.buildOutflowMerchantKeys(historyOutflows, ctx);
+
+      // Layer 1: is_income categorized transaction -> "Income"
+      const sanitizedSalary = shield.sanitizeTransaction(incomeTxn, ctx, outflowKeys);
+      expect(sanitizedSalary.merchant).toBe('Income');
+      expect(sanitizedSalary.redactedFields).toContain('income_source');
+
+      // Layer 2A: uncategorized inflow with no prior outflows -> "Income"
+      const sanitizedUnknown = shield.sanitizeTransaction(unknownInflow, ctx, outflowKeys);
+      expect(sanitizedUnknown.merchant).toBe('Income');
+      expect(sanitizedUnknown.redactedFields).toContain('income_source');
+
+      // Layer 2A: uncategorized inflow WITH prior outflow to same merchant -> retail refund, not masked
+      const sanitizedRefund = shield.sanitizeTransaction(retailRefund, ctx, outflowKeys);
+      expect(sanitizedRefund.merchant).toBe('AMAZON MARKETPLACE US');
+
+      // buildMerchantStubs keeps distinct unknown payers as separate "Income" stubs
+      const stubs = shield.buildMerchantStubs(
+        [unknownInflow, secondUnknownInflow, retailRefund],
+        ctx,
+        outflowKeys,
+      );
+      expect(stubs).toHaveLength(3);
+      const incomeStubs = stubs.filter((s) => s.isIncomeMasked);
+      expect(incomeStubs).toHaveLength(2);
+      expect(incomeStubs.every((s) => s.stub.merchant === 'Income')).toBe(true);
+      expect(incomeStubs.every((s) => s.stub.incomeMasked === true)).toBe(true);
+      const serialized = JSON.stringify(stubs.map((s) => s.stub));
+      expect(serialized).not.toContain('NORTHSTAR');
+      expect(serialized).not.toContain('FREELANCE CLIENT');
+      expect(serialized).toContain('AMAZON MARKETPLACE US');
+    }
+
+    // Full mode remains unredacted
+    const fullShield = new PrivacyShield(makeTestConfig({ privacyMode: 'full', redactNotes: false }));
+    const fullKeys = fullShield.buildOutflowMerchantKeys(historyOutflows, ctx);
+    expect(fullShield.sanitizeTransaction(incomeTxn, ctx, fullKeys).merchant).toBe(
+      'SECRET EMPLOYER CORP',
+    );
+    expect(fullShield.sanitizeTransaction(unknownInflow, ctx, fullKeys).merchant).toBe(
+      'NORTHSTAR PAYOUTS LIMITED',
+    );
+  });
 });
